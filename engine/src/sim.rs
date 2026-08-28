@@ -364,6 +364,9 @@ fn resolve_possession(
 ) -> PossOutcome {
     let shooter = weighted_pick(&off.usage, rng);
     let r = off.players[shooter].ratings.clone();
+    // Current form: a slumping (or holding-out) player shoots worse. Form 1.0 is
+    // neutral; each 0.1 below costs ~1.6% on his shot. Applied like `chem` below.
+    let form_adj = (off.players[shooter].form - 1.0) * 0.16;
     let def_int = def.team_int_def;
     let def_perim = def.team_perim_def;
 
@@ -395,7 +398,7 @@ fn resolve_possession(
         off.lines[shooter].tpa += 1;
         // Elite shooters land ~40% from deep; league ~35%. Contested by the
         // defense's perimeter D.
-        let p = (0.335 + (r.three as f64 - 55.0) * 0.004 - (def_perim - 50.0) * 0.0035 + home_edge + off.chem)
+        let p = (0.335 + (r.three as f64 - 55.0) * 0.004 - (def_perim - 50.0) * 0.0035 + home_edge + off.chem + form_adj)
             .clamp(0.18, 0.46);
         let made = rng.gen::<f64>() < p;
         if made {
@@ -404,12 +407,12 @@ fn resolve_possession(
         (made, 3u32, 0.82, PlayKind::Three)
     } else if is_mid {
         // Mid-range two, contested on the perimeter.
-        let p = (0.40 + (r.mid_range as f64 - 55.0) * 0.004 - (def_perim - 50.0) * 0.003 + home_edge + off.chem)
+        let p = (0.40 + (r.mid_range as f64 - 55.0) * 0.004 - (def_perim - 50.0) * 0.003 + home_edge + off.chem + form_adj)
             .clamp(0.25, 0.55);
         (rng.gen::<f64>() < p, 2u32, 0.45, PlayKind::MidRange)
     } else if r.post >= 60 && r.post > r.ball_handling && rng.gen::<f64>() < 0.5 {
         // Post-up: back-to-the-basket scoring, contested by interior D.
-        let p = (0.50 + (r.post as f64 - 60.0) * 0.0028 - (def_int - 50.0) * 0.0035 + home_edge + off.chem)
+        let p = (0.50 + (r.post as f64 - 60.0) * 0.0028 - (def_int - 50.0) * 0.0035 + home_edge + off.chem + form_adj)
             .clamp(0.22, 0.72);
         (rng.gen::<f64>() < p, 2u32, 0.40, PlayKind::Post)
     } else {
@@ -421,7 +424,7 @@ fn resolve_possession(
         let finish = if dunk { r.dunk } else { r.layup } as f64;
         // Dunks convert high; layups are around the low-50s for good finishers.
         let base = if dunk { 0.68 } else { 0.52 };
-        let p = (base + (finish - 60.0) * 0.0028 + drive_adv * 0.0028 - (def_int - 50.0) * 0.0035 + home_edge + off.chem)
+        let p = (base + (finish - 60.0) * 0.0028 + drive_adv * 0.0028 - (def_int - 50.0) * 0.0035 + home_edge + off.chem + form_adj)
             .clamp(0.20, 0.76);
         (rng.gen::<f64>() < p, 2u32, 0.55, if dunk { PlayKind::Dunk } else { PlayKind::Layup })
     };

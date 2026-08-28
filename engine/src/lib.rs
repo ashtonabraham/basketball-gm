@@ -160,6 +160,46 @@ mod integration_tests {
     }
 
     #[test]
+    fn cold_streak_event_starts_a_slump() {
+        let mut league = League::new(5);
+        league.select_team(0);
+        let pid = league.teams[0].roster[0];
+        league.player_events.push(PlayerEvent {
+            id: 777, season: 1, player_id: pid, kind: PlayerEventKind::ColdStreak,
+            status: EventStatus::Pending, outcome: String::new(), trigger_at: 0,
+        });
+        league.resolve_player_event(777, 1); // "play through it" -> slump
+
+        let form = league.players.iter().find(|p| p.id == pid).unwrap().form;
+        assert!(form < 1.0, "a slump should knock his form below 1.0");
+        assert!(league.active_situations().iter().any(|(id, _, label, _)| *id == pid && *label == "Slump"));
+
+        // Situations (and form) don't carry into the postseason.
+        league.sim_to_end_of_season();
+        league.start_playoffs();
+        assert!(league.situations.is_empty());
+        assert_eq!(league.players.iter().find(|p| p.id == pid).unwrap().form, 1.0);
+    }
+
+    #[test]
+    fn declined_extension_can_chain_to_a_holdout() {
+        let mut league = League::new(9);
+        league.select_team(0);
+        let pid = league.teams[0].roster[0];
+        // A mercenary always escalates when told to wait.
+        league.players.iter_mut().find(|p| p.id == pid).unwrap().personality = PlayerTrait::Mercenary;
+        league.player_events.push(PlayerEvent {
+            id: 888, season: 1, player_id: pid, kind: PlayerEventKind::ExtensionAsk,
+            status: EventStatus::Pending, outcome: String::new(), trigger_at: 0,
+        });
+        league.resolve_player_event(888, 1); // "tell him to wait"
+
+        // A follow-up holdout event is now scheduled for later in the season.
+        assert!(league.player_events.iter().any(|e| e.kind == PlayerEventKind::ExtensionHoldout
+            && e.status == EventStatus::Scheduled));
+    }
+
+    #[test]
     fn arrest_suspension_benches_a_player() {
         let mut league = League::new(4);
         league.select_team(0);
@@ -172,6 +212,7 @@ mod integration_tests {
             kind: PlayerEventKind::Arrest,
             status: EventStatus::Pending,
             outcome: String::new(),
+            trigger_at: 0,
         });
         league.resolve_player_event(999, 0); // "suspend him"
         let susp = league.players.iter().find(|p| p.id == pid).unwrap().suspended;

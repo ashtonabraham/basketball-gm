@@ -194,6 +194,9 @@ fn default_trait() -> PlayerTrait {
 fn default_morale() -> f64 {
     0.55
 }
+fn default_form() -> f64 {
+    1.0
+}
 
 /// A player.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,6 +215,11 @@ pub struct Player {
     /// Games remaining on a suspension (the rare arrest); 0 = available.
     #[serde(default)]
     pub suspended: u32,
+    /// Current on-court form, a 0–1 multiplier the simulator reads (1.0 = normal).
+    /// Ongoing situations (a slump, a holdout) push this below 1.0; it's rebuilt
+    /// from active situations each game, so it's transient, not a skill change.
+    #[serde(default = "default_form")]
+    pub form: f64,
     /// The team this player last played for, remembered when his contract
     /// expires so free agency can factor in loyalty/morale toward re-signing.
     #[serde(default)]

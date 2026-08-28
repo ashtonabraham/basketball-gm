@@ -270,6 +270,7 @@ impl OwnerGoal {
 /// player for a few games.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlayerEventKind {
+    // --- original set ---
     /// Wants more minutes/touches.
     WantsRole,
     /// Wants the club to back a community event.
@@ -280,12 +281,66 @@ pub enum PlayerEventKind {
     Viral,
     /// Arrested (rare) — can carry a short suspension.
     Arrest,
+    // --- personality-driven drama ---
+    /// Butting heads with the coaching staff (fits a Hothead).
+    CoachClash,
+    /// Wants to captain a players-only meeting (fits a Leader).
+    LeaderRally,
+    /// Sulking that a teammate gets the spotlight (fits a Mercenary/Hothead).
+    Jealousy,
+    // --- media & money ---
+    /// A brand wants to sign him to an endorsement.
+    Endorsement,
+    /// A social-media dust-up that can boil over into a media storm.
+    SocialSpat,
+    /// A shooting slump he's pressing through — can tip into a real cold streak.
+    ColdStreak,
+    /// Angling for a contract extension.
+    ExtensionAsk,
+    /// Chained follow-up: he's escalated to a holdout after being turned down.
+    ExtensionHoldout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventStatus {
+    /// Queued to trigger later (a chained follow-up); becomes Pending in time.
+    #[serde(alias = "Queued")]
+    Scheduled,
     Pending,
     Resolved,
+}
+
+/// An ongoing situation attached to a player — a state the GM has to live with
+/// (or resolve) that bites every game until it clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SituationKind {
+    /// A cold streak: his on-court form dips for a stretch, then passes.
+    Slump,
+    /// A lingering controversy that bleeds fan interest until it dies down.
+    MediaStorm,
+    /// A contract holdout: distracted and out of sorts (low form + morale bleed)
+    /// until you extend/trade him, or he eventually caves.
+    Holdout,
+}
+
+impl SituationKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            SituationKind::Slump => "Slump",
+            SituationKind::MediaStorm => "Media storm",
+            SituationKind::Holdout => "Holdout",
+        }
+    }
+}
+
+/// A live situation instance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Situation {
+    pub id: u32,
+    pub player_id: PlayerId,
+    pub kind: SituationKind,
+    /// Games remaining before it clears on its own.
+    pub games_left: u32,
 }
 
 /// An instance of a player event.
@@ -299,6 +354,10 @@ pub struct PlayerEvent {
     /// A one-line summary of what happened, once resolved (for the news feed).
     #[serde(default)]
     pub outcome: String,
+    /// For a `Scheduled` follow-up: the user games-played count at which it
+    /// becomes `Pending`. Ignored for one-shot events.
+    #[serde(default)]
+    pub trigger_at: u32,
 }
 
 /// How interested a free agent is in the user's current offer.
@@ -517,6 +576,11 @@ pub struct League {
     next_event_id: u32,
     #[serde(default)]
     player_events_offered: u32,
+    /// Ongoing situations (slumps, media storms, holdouts) on the user's team.
+    #[serde(default)]
+    pub situations: Vec<Situation>,
+    #[serde(default)]
+    next_situation_id: u32,
     /// Short notes from the owner this season (goal outcomes, warnings), newest last.
     #[serde(default)]
     pub owner_remarks: Vec<String>,
@@ -564,6 +628,8 @@ impl League {
             player_events: Vec::new(),
             next_event_id: 0,
             player_events_offered: 0,
+            situations: Vec::new(),
+            next_situation_id: 0,
             owner_remarks: Vec::new(),
             owner_warning: false,
             fired: false,
@@ -698,7 +764,7 @@ impl League {
         Player {
             id, name, age, position: pos, ratings, potential,
             personality: gen_personality(rng), morale: rng.gen_range(0.45..0.70), suspended: 0,
-            prev_team: None,
+            form: 1.0, prev_team: None,
             team: Some(team_id), draft_season: None, contract,
         }
     }
@@ -774,6 +840,7 @@ impl League {
         if let Some(uid) = self.user_team_id {
             if played_teams.contains(&uid) {
                 self.tick_locker_room(uid);
+                self.tick_situations();
             }
         }
     }
@@ -803,6 +870,96 @@ impl League {
             let drop = if p.morale < REQUEST { SELF_DECAY + ripple } else { ripple };
             p.morale = (p.morale - drop).max(0.05);
         }
+    }
+
+    // ---- Ongoing situations (slumps, media storms, holdouts) ----
+
+    /// Begin a situation on a player (no-op if he already has that same kind).
+    fn start_situation(&mut self, pid: PlayerId, kind: SituationKind, games: u32) {
+        if self.situations.iter().any(|s| s.player_id == pid && s.kind == kind) {
+            return;
+        }
+        let id = self.next_situation_id;
+        self.next_situation_id += 1;
+        self.situations.push(Situation { id, player_id: pid, kind, games_left: games });
+        self.refresh_forms();
+    }
+
+    /// End a specific situation early (e.g. you extended a holdout).
+    fn resolve_situation(&mut self, pid: PlayerId, kind: SituationKind) {
+        self.situations.retain(|s| !(s.player_id == pid && s.kind == kind));
+        self.refresh_forms();
+    }
+
+    /// The label of a player's current situation, if any (for roster/modal flags).
+    pub fn player_situation_label(&self, pid: PlayerId) -> Option<&'static str> {
+        self.situations.iter().find(|s| s.player_id == pid).map(|s| s.kind.label())
+    }
+
+    /// One game's worth of situation upkeep: apply per-game effects, count each
+    /// down, drop the finished (or stale) ones, then rebuild everyone's form.
+    fn tick_situations(&mut self) {
+        let Some(uid) = self.user_team_id else { return };
+
+        // Prune situations for players no longer on the user's roster. We collect
+        // the valid ids first so we don't borrow `self.players` inside `retain`,
+        // which also borrows `self.situations`.
+        let valid: std::collections::HashSet<PlayerId> =
+            self.players.iter().filter(|p| p.team == Some(uid)).map(|p| p.id).collect();
+        self.situations.retain(|s| valid.contains(&s.player_id));
+
+        // Per-game effects + countdown. Gather effects, then apply (again to
+        // avoid overlapping borrows of self).
+        let mut fan_bleed = 0.0;
+        let mut morale_hits: Vec<PlayerId> = Vec::new();
+        for s in &mut self.situations {
+            match s.kind {
+                SituationKind::MediaStorm => fan_bleed += 0.010, // fans tune out
+                SituationKind::Holdout => morale_hits.push(s.player_id), // he stews
+                SituationKind::Slump => {} // handled purely through `form`
+            }
+            s.games_left = s.games_left.saturating_sub(1);
+        }
+        self.situations.retain(|s| s.games_left > 0);
+
+        if fan_bleed > 0.0 {
+            self.bump_fan_interest(-fan_bleed);
+        }
+        for pid in morale_hits {
+            self.bump_morale(pid, -0.010);
+        }
+        self.refresh_forms();
+    }
+
+    /// Rebuild every player's `form` from scratch based on active situations, so
+    /// it's always exactly right (and returns to 1.0 the moment a situation ends).
+    fn refresh_forms(&mut self) {
+        for p in &mut self.players {
+            p.form = 1.0;
+        }
+        for s in &self.situations {
+            let f = match s.kind {
+                SituationKind::Slump => 0.78,
+                SituationKind::Holdout => 0.72,
+                SituationKind::MediaStorm => 1.0, // no on-court hit
+            };
+            if f < 1.0 {
+                if let Some(p) = self.players.iter_mut().find(|p| p.id == s.player_id) {
+                    p.form = p.form.min(f);
+                }
+            }
+        }
+    }
+
+    /// Active situations for the UI: (player id, name, label, games left).
+    pub fn active_situations(&self) -> Vec<(PlayerId, String, &'static str, u32)> {
+        self.situations
+            .iter()
+            .map(|s| {
+                let name = self.players.iter().find(|p| p.id == s.player_id).map(|p| p.name.clone()).unwrap_or_default();
+                (s.player_id, name, s.kind.label(), s.games_left)
+            })
+            .collect()
     }
 
     /// Simulate the next day of games. Returns the day simmed, or `None` if the
@@ -880,10 +1037,12 @@ impl League {
     /// yet — use the `playoff_sim_*` methods to advance.
     pub fn start_playoffs(&mut self) {
         assert!(self.regular_season_complete(), "regular season not finished");
-        // Suspensions don't carry into the postseason.
+        // Suspensions and regular-season situations don't carry into the postseason.
         for p in &mut self.players {
             p.suspended = 0;
+            p.form = 1.0;
         }
+        self.situations.clear();
         let east = playoff_seeds(&self.teams, Conference::East);
         let west = playoff_seeds(&self.teams, Conference::West);
 
@@ -1851,25 +2010,32 @@ impl League {
 
     // ---- Player events (storylines) ----
 
-    /// Maybe pop a player storyline mid-season. One pending at a time, capped per
-    /// season, and never stacked on a pending owner goal.
+    /// Maybe pop a player storyline mid-season. First promotes any scheduled
+    /// follow-up whose time has come (chained storylines); otherwise, with some
+    /// chance, spins up a fresh event on a random player — weighted by his
+    /// personality. One pending at a time, capped per season.
     fn maybe_offer_player_event(&mut self) {
         let Some(uid) = self.user_team_id else { return };
+        let gp = self.user_games_played();
+
+        // Chained follow-ups: flip due `Scheduled` events to `Pending`.
+        for e in self.player_events.iter_mut() {
+            if e.status == EventStatus::Scheduled && e.season == self.season && e.trigger_at <= gp {
+                e.status = EventStatus::Pending;
+            }
+        }
+
         if self.pending_goal().is_some() {
             return;
         }
         if self.player_events.iter().any(|e| e.status == EventStatus::Pending) {
-            return;
+            return; // a promoted follow-up (or existing event) takes priority
         }
-        if self.player_events_offered >= 5 {
-            return;
-        }
-        let gp = self.user_games_played();
-        if gp < 4 {
+        if self.player_events_offered >= 5 || gp < 4 {
             return;
         }
         let mut rng = StdRng::seed_from_u64(self.seed ^ 0xE7E7_u64 ^ ((self.season as u64) << 10) ^ (gp as u64));
-        if rng.gen::<f64>() >= 0.12 {
+        if rng.gen::<f64>() >= 0.13 {
             return;
         }
         let roster: Vec<PlayerId> = self.teams.iter().find(|t| t.id == uid).map(|t| t.roster.clone()).unwrap_or_default();
@@ -1877,17 +2043,49 @@ impl League {
             return;
         }
         let pid = roster[rng.gen_range(0..roster.len())];
-        let kind = match rng.gen_range(0..100) {
-            0..=2 => PlayerEventKind::Arrest, // extremely rare
-            3..=30 => PlayerEventKind::WantsRole,
-            31..=55 => PlayerEventKind::GymWork,
-            56..=80 => PlayerEventKind::Viral,
-            _ => PlayerEventKind::Charity,
-        };
+        let kind = self.pick_event_kind(pid, &mut rng);
         let id = self.next_event_id;
         self.next_event_id += 1;
-        self.player_events.push(PlayerEvent { id, season: self.season, player_id: pid, kind, status: EventStatus::Pending, outcome: String::new() });
+        self.player_events.push(PlayerEvent { id, season: self.season, player_id: pid, kind, status: EventStatus::Pending, outcome: String::new(), trigger_at: 0 });
         self.player_events_offered += 1;
+    }
+
+    /// Pick an event kind for a player, leaning on his personality so a Hothead
+    /// draws drama, a Mercenary chases money, a Fan Favorite gets brand deals,
+    /// etc. Falls back to a broad grab-bag.
+    fn pick_event_kind(&self, pid: PlayerId, rng: &mut impl Rng) -> PlayerEventKind {
+        use PlayerEventKind::*;
+        // The rare arrest is always on the table.
+        if rng.gen_range(0..100) < 3 {
+            return Arrest;
+        }
+        let trait_ = self.players.iter().find(|p| p.id == pid).map(|p| p.personality);
+        // ~50% of the time, draw something that fits who he is.
+        if rng.gen::<f64>() < 0.5 {
+            if let Some(t) = trait_ {
+                let flip = rng.gen::<bool>();
+                match t {
+                    PlayerTrait::Hothead => return if flip { CoachClash } else { Jealousy },
+                    PlayerTrait::Leader => return LeaderRally,
+                    PlayerTrait::Mercenary => return if flip { ExtensionAsk } else { Jealousy },
+                    PlayerTrait::FanFavorite => return if flip { Endorsement } else { Viral },
+                    PlayerTrait::GymRat => return GymWork,
+                    PlayerTrait::Loyal => return if flip { Charity } else { WantsRole },
+                    _ => {}
+                }
+            }
+        }
+        // Generic grab-bag.
+        match rng.gen_range(0..100) {
+            0..=16 => WantsRole,
+            17..=31 => GymWork,
+            32..=45 => Viral,
+            46..=57 => Charity,
+            58..=68 => Endorsement,
+            69..=78 => SocialSpat,
+            79..=88 => ColdStreak,
+            _ => ExtensionAsk,
+        }
     }
 
     /// The player event awaiting a decision, if any.
@@ -1924,6 +2122,46 @@ impl League {
                 format!("Trouble: {name} arrested"),
                 format!("{name} was arrested overnight, and the story is everywhere. How do you respond?"),
                 vec!["Suspend him (3 games)".into(), "Stand by him".into()],
+            ),
+            PlayerEventKind::CoachClash => (
+                format!("{name} vs. the coaching staff"),
+                format!("{name} blew up at an assistant in film session. The room is watching how you handle it."),
+                vec!["Back the coach".into(), "Side with your player".into()],
+            ),
+            PlayerEventKind::LeaderRally => (
+                format!("{name} wants to lead"),
+                format!("{name} is asking to run a players-only meeting to set the tone for the stretch run."),
+                vec!["Let him lead".into(), "Keep it coach-led".into()],
+            ),
+            PlayerEventKind::Jealousy => (
+                format!("{name} feels overshadowed"),
+                format!("{name} is privately stewing that a teammate is getting all the shine. How do you handle it?"),
+                vec!["Reassure him personally".into(), "Tell him to focus on winning".into()],
+            ),
+            PlayerEventKind::Endorsement => (
+                format!("{name} lands a brand deal"),
+                format!("A national brand wants {name} as the face of a campaign — great exposure for the club, but it's a distraction."),
+                vec!["Endorse it (marketing win)".into(), "Ask him to wait until summer".into()],
+            ),
+            PlayerEventKind::SocialSpat => (
+                format!("{name} in a social-media spat"),
+                format!("{name} is trading shots with a rival online and it's getting attention. Rein it in?"),
+                vec!["Tell him to cool it".into(), "Let him have fun with it".into()],
+            ),
+            PlayerEventKind::ColdStreak => (
+                format!("{name} is pressing"),
+                format!("{name}'s shot has abandoned him and you can see him gripping it tight. How do you play it?"),
+                vec!["Sit him a game to reset".into(), "Play through it".into()],
+            ),
+            PlayerEventKind::ExtensionAsk => (
+                format!("{name} wants an extension"),
+                format!("{name}'s camp is pushing for a new deal now rather than testing the market. What's the word?"),
+                vec!["Extend him (+2 yrs, morale)".into(), "Tell him to wait".into()],
+            ),
+            PlayerEventKind::ExtensionHoldout => (
+                format!("{name} threatens to hold out"),
+                format!("After being told to wait, {name} is now threatening to hold out unless he gets his deal. This is a standoff."),
+                vec!["Cave and extend him".into(), "Hold firm (he sits out unhappy)".into()],
             ),
         }
     }
@@ -1993,6 +2231,101 @@ impl League {
                 self.owner_trust = (self.owner_trust - 0.05).clamp(0.0, 1.0);
                 format!("You stood by {name} — a divisive call with the fans.")
             }
+
+            // --- personality-driven drama ---
+            (PlayerEventKind::CoachClash, 0) => {
+                self.bump_morale(pid, -0.08);
+                self.bump_team_morale(uid, pid, 0.03);
+                self.owner_trust = (self.owner_trust + 0.01).clamp(0.0, 1.0);
+                format!("You backed the coach. {name} sulked, but the room respects the line.")
+            }
+            (PlayerEventKind::CoachClash, _) => {
+                self.bump_morale(pid, 0.10);
+                self.bump_team_morale(uid, pid, -0.04);
+                self.owner_trust = (self.owner_trust - 0.02).clamp(0.0, 1.0);
+                format!("You sided with {name}. He's grateful — the staff, less so.")
+            }
+            (PlayerEventKind::LeaderRally, 0) => {
+                self.bump_morale(pid, 0.08);
+                self.bump_team_morale(uid, pid, 0.04);
+                format!("You let {name} lead the meeting — the whole locker room stood a little taller.")
+            }
+            (PlayerEventKind::LeaderRally, _) => {
+                self.bump_morale(pid, -0.05);
+                format!("You kept it coach-led. {name} felt his voice went unheard.")
+            }
+            (PlayerEventKind::Jealousy, 0) => {
+                self.bump_morale(pid, 0.10);
+                format!("A one-on-one with {name} smoothed things over.")
+            }
+            (PlayerEventKind::Jealousy, _) => {
+                self.bump_morale(pid, -0.06);
+                self.bump_team_morale(uid, pid, 0.01);
+                format!("You told {name} to focus on winning. Tough love — we'll see how he takes it.")
+            }
+
+            // --- media & money ---
+            (PlayerEventKind::Endorsement, 0) => {
+                self.bump_morale(pid, 0.08);
+                self.bump_fan_interest(0.06);
+                format!("You blessed {name}'s brand deal — great exposure for the franchise.")
+            }
+            (PlayerEventKind::Endorsement, _) => {
+                self.bump_morale(pid, -0.05);
+                format!("You asked {name} to hold off on the endorsement. He wasn't happy about it.")
+            }
+            (PlayerEventKind::SocialSpat, 0) => {
+                self.bump_morale(pid, -0.03);
+                format!("You told {name} to cool it online. Crisis averted.")
+            }
+            (PlayerEventKind::SocialSpat, _) => {
+                // A gamble: usually harmless fun, but it can blow up into a storm.
+                let mut rng = StdRng::seed_from_u64(self.seed ^ 0xEFEF_u64 ^ id as u64);
+                if rng.gen::<f64>() < 0.55 {
+                    self.bump_fan_interest(0.05);
+                    format!("You let {name} have fun with it — the fans loved the personality.")
+                } else {
+                    self.start_situation(pid, SituationKind::MediaStorm, 10);
+                    self.bump_fan_interest(-0.04);
+                    format!("It backfired — {name}'s spat spiraled into a media storm.")
+                }
+            }
+            (PlayerEventKind::ColdStreak, 0) => {
+                self.bump_morale(pid, -0.03);
+                format!("You sat {name} a game to clear his head — no lingering slump.")
+            }
+            (PlayerEventKind::ColdStreak, _) => {
+                self.start_situation(pid, SituationKind::Slump, 8);
+                format!("You told {name} to shoot his way out of it — but the cold streak set in.")
+            }
+            (PlayerEventKind::ExtensionAsk, 0) => {
+                self.extend_contract(pid, 2);
+                self.bump_morale(pid, 0.14);
+                format!("You extended {name} — locked in and thrilled about it.")
+            }
+            (PlayerEventKind::ExtensionAsk, _) => {
+                self.bump_morale(pid, -0.06);
+                // A star or a mercenary may escalate to a holdout down the line.
+                let escalates = self.players.iter().find(|p| p.id == pid).map(|p| p.overall() >= 78 || p.personality == PlayerTrait::Mercenary).unwrap_or(false);
+                if escalates {
+                    self.schedule_followup(pid, PlayerEventKind::ExtensionHoldout, 12);
+                    format!("You told {name} to wait. His camp didn't take it well — this may not be over.")
+                } else {
+                    format!("You told {name} to wait on the extension.")
+                }
+            }
+            (PlayerEventKind::ExtensionHoldout, 0) => {
+                self.extend_contract(pid, 2);
+                self.resolve_situation(pid, SituationKind::Holdout);
+                self.bump_morale(pid, 0.10);
+                format!("You caved and extended {name}. The holdout's over and he's back locked in.")
+            }
+            (PlayerEventKind::ExtensionHoldout, _) => {
+                self.start_situation(pid, SituationKind::Holdout, 15);
+                self.bump_morale(pid, -0.15);
+                self.bump_team_morale(uid, pid, -0.03);
+                format!("You held firm. {name} is holding out — distracted, out of form, and dragging the room.")
+            }
         };
         self.player_events[idx].status = EventStatus::Resolved;
         self.player_events[idx].outcome = outcome;
@@ -2042,6 +2375,33 @@ impl League {
     fn suspend_player(&mut self, pid: PlayerId, games: u32) {
         if let Some(p) = self.players.iter_mut().find(|p| p.id == pid) {
             p.suspended = games;
+        }
+    }
+
+    /// Queue a chained follow-up event to become Pending after `games` more of
+    /// the user's games have been played.
+    fn schedule_followup(&mut self, pid: PlayerId, kind: PlayerEventKind, games: u32) {
+        let trigger_at = self.user_games_played() + games;
+        let id = self.next_event_id;
+        self.next_event_id += 1;
+        self.player_events.push(PlayerEvent {
+            id,
+            season: self.season,
+            player_id: pid,
+            kind,
+            status: EventStatus::Scheduled,
+            outcome: String::new(),
+            trigger_at,
+        });
+    }
+
+    /// Extend a player: add years and bump his salary to at least market (a
+    /// raise). Costs cap space — which is the point of saying yes.
+    fn extend_contract(&mut self, pid: PlayerId, add_years: u8) {
+        if let Some(p) = self.players.iter_mut().find(|p| p.id == pid) {
+            let mkt = market_salary(p.overall());
+            p.contract.years = (p.contract.years + add_years).min(6);
+            p.contract.salary = p.contract.salary.max(mkt);
         }
     }
 
@@ -2156,6 +2516,7 @@ impl League {
                 personality: gen_personality(&mut rng),
                 morale: 0.6,
                 suspended: 0,
+                form: 1.0,
                 prev_team: None,
                 team: None,
                 draft_season: None,
@@ -3306,6 +3667,7 @@ impl League {
         self.side_quests_offered = 0;
         self.player_events_offered = 0;
         self.owner_remarks.clear();
+        self.situations.clear();
         self.set_season_goal();
         self.phase = Phase::RegularSeason;
     }

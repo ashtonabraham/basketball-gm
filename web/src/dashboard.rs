@@ -481,7 +481,8 @@ fn RosterPanel() -> impl IntoView {
                     (p.id, p.name.clone(), p.position.abbrev(), p.age, p.overall(), p.potential,
                      p.contract.salary_str(), p.contract.years,
                      r.inside(), r.outside(), r.playmaking(), r.defending(), r.athletic(),
-                     p.morale, p.personality.label(), p.morale < 0.30, p.suspended)
+                     p.morale, p.personality.label(), p.morale < 0.30, p.suspended,
+                     l.player_situation_label(p.id))
                 })
                 .collect();
             ps.sort_by(|a, b| b.4.cmp(&a.4));
@@ -538,7 +539,7 @@ fn RosterPanel() -> impl IntoView {
                     <th title="Playmaking">"PMK"</th><th title="Defense">"DEF"</th><th title="Physical">"ATH"</th>
                 </tr></thead>
                 <tbody>
-                    {move || players().into_iter().map(|(id, name, pos, age, ovr, pot, salary, years, ins, out, plm, def, ath, morale, trait_label, wants, susp)| {
+                    {move || players().into_iter().map(|(id, name, pos, age, ovr, pot, salary, years, ins, out, plm, def, ath, morale, trait_label, wants, susp, sit)| {
                         let mood_cls = if morale >= 0.6 { "morale-fill hi" } else if morale >= 0.35 { "morale-fill mid" } else { "morale-fill lo" };
                         view! {
                             <tr class="row">
@@ -547,7 +548,7 @@ fn RosterPanel() -> impl IntoView {
                                 <td>{age}</td>
                                 <td><span class="ovr">{ovr}</span></td>
                                 <td>{pot}</td>
-                                <td class="trait-cell">{trait_label}{wants.then(|| " \u{26a0}")}{(susp > 0).then(|| format!(" \u{1f6a8}{susp}"))}</td>
+                                <td class="trait-cell">{trait_label}{wants.then(|| " \u{26a0}")}{(susp > 0).then(|| format!(" \u{1f6a8}{susp}"))}{sit.map(|s| format!(" \u{2022} {s}"))}</td>
                                 <td>
                                     <span class="morale-bar sm" title=format!("{:.0}% morale", morale * 100.0)>
                                         <span class=mood_cls style=format!("width:{}%", (morale * 100.0).round())></span>
@@ -1332,6 +1333,7 @@ fn OwnerPanel() -> impl IntoView {
     let resolved = move || league.with(|l| l.resolved_goals().into_iter().map(|g| (g.description(), goal_status_label(g.status), g.mandatory, matches!(g.status, engine::GoalStatus::Completed))).collect::<Vec<_>>());
     let news = move || league.with(|l| l.recent_player_events());
     let remarks = move || league.with(|l| l.recent_owner_remarks());
+    let situations = move || league.with(|l| l.active_situations());
 
     view! {
         <div class="card" style="margin-bottom:1.25rem">
@@ -1400,6 +1402,21 @@ fn OwnerPanel() -> impl IntoView {
                             <span class=if is_main { "goal-tag main" } else { "goal-tag side" }>{if is_main { "MAIN" } else { "SIDE" }}</span>
                             <span class="goal-row-desc">{desc}</span>
                             <span class=if ok { "goal-row-status ok" } else { "goal-row-status bad" }>{status}</span>
+                        </div>
+                    }).collect_view()}
+                </div>
+            </div>
+        </Show>
+
+        <Show when=move || !situations().is_empty()>
+            <div class="card" style="margin-bottom:1.25rem">
+                <h3 class="card-title">"Active Situations"</h3>
+                <div class="goal-list">
+                    {move || situations().into_iter().map(|(id, name, label, games)| view! {
+                        <div class="goal-row">
+                            <span class="sit-tag">{label}</span>
+                            <span class="goal-row-desc"><crate::ui::PlayerLink id=id name=name/></span>
+                            <span class="goal-row-prog">{format!("{games} games left")}</span>
                         </div>
                     }).collect_view()}
                 </div>
